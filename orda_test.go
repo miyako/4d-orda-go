@@ -387,6 +387,34 @@ func TestSessions(t *testing.T) {
 	})
 }
 
+// The server drops a kept-alive connection without answering: a write must be sent once, and reported.
+func TestLostWrites(t *testing.T) {
+	ctx := context.Background()
+	cmd := exec.Command("python3", "testdata/spec/drop.py")
+	out := must(cmd.StdoutPipe())(t)
+	var log bytes.Buffer
+	cmd.Stderr = &log
+	if err := cmd.Start(); err != nil {
+		t.Skip("python3 is needed for the server: ", err)
+	}
+	stop := sync.OnceFunc(func() { cmd.Process.Kill(); cmd.Wait() })
+	defer stop()
+	port := strings.TrimSpace(must(bufio.NewReader(out).ReadString('\n'))(t))
+	writes := []func(*DB) error{
+		func(db *DB) error { _, err := db.Call(ctx, "write", 1); return err },
+		func(db *DB) error { return db.Logout(ctx) },
+		func(db *DB) error { _, err := db.UploadBytes(ctx, []byte("data"), false); return err },
+	}
+	for _, write := range writes {
+		db := must(Open(ctx, "http://127.0.0.1:"+port, Options{}))(t)
+		must(db.do(ctx, request{method: "GET", path: "$catalog/$all"}))(t) // leaves a connection open
+		fails(t, "lost write", write(db), ErrNetwork)
+		db.Close()
+	}
+	stop() // the log is complete once the process has ended
+	same(t, "writes sent", len(writes), strings.Count(log.String(), "POST "))
+}
+
 func TestNetworkFailure(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
